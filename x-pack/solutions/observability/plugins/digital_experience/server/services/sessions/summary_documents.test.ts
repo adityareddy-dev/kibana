@@ -218,6 +218,7 @@ describe('toSessionDocuments', () => {
   const products = 'https://shop.example.com/products';
   const cartPage = 'https://shop.example.com/cart?step=1';
   const cartNavigation = '2026-11-10T10:00:05.500Z';
+  const cartItems = 'https://shop.example.com/cart/items';
   const cartLoad = {
     pages: [products, cartPage],
     visit_count: 2,
@@ -244,9 +245,38 @@ describe('toSessionDocuments', () => {
 
   it.each<[string, EsqlRow]>([
     ['an in-app navigation', { load_navigations: null }],
+    ['an in-app navigation after a page load', { load_navigations: '2026-11-10T10:00:00.000Z' }],
     ['a different page', { document_urls: 'https://shop.example.com/other' }],
     ['a span before the previous navigation', { document_starts: '2026-11-10T09:59:59.000Z' }],
     ['a span after the navigation', { document_starts: '2026-11-10T10:00:06.000Z' }],
+    [
+      'a load of a page the router did not go to',
+      {
+        visit_count: 3,
+        visit_urls: ['https://shop.example.com/checkout', cartItems, products],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:05.400Z', '2026-11-10T10:00:00.000Z'],
+      },
+    ],
+    [
+      'navigations without a URL',
+      {
+        visit_count: 3,
+        visit_urls: ['', '', products],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:05.400Z', '2026-11-10T10:00:00.000Z'],
+      },
+    ],
+    [
+      'the span of the page load before it',
+      {
+        visit_count: 3,
+        visit_urls: [cartItems, cartItems, products],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:05.400Z', '2026-11-10T10:00:00.000Z'],
+        load_navigations: [cartNavigation, '2026-11-10T10:00:00.000Z'],
+        document_urls: products,
+        document_starts: '2026-11-10T09:59:59.500Z',
+        js_error_times: '2026-11-10T09:59:59.800Z',
+      },
+    ],
   ])('does not move issues for %s', (_, overrides) => {
     const [document] = toSessionDocuments([summaryRow({ ...cartLoad, ...overrides })]);
 
@@ -292,6 +322,184 @@ describe('toSessionDocuments', () => {
 
     expect(document.js_error_pages).toEqual(['/cart']);
     expect(document.failed_request_pages).toEqual(['/cart']);
+  });
+
+  it('leaves the first page load its span when a later load of that page has none', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        pages: [cartPage, products],
+        visit_count: 3,
+        page_view_count: 3,
+        visit_urls: [cartPage, products, cartPage],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:03.000Z', '2026-11-10T10:00:01.000Z'],
+        load_navigations: [cartNavigation, '2026-11-10T10:00:01.000Z'],
+        document_starts: '2026-11-10T10:00:00.000Z',
+        js_error_times: '2026-11-10T10:00:06.000Z',
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart']);
+  });
+
+  it('starts both loads at their own spans when a page reloads in the millisecond of DOMContentLoaded', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        visit_count: 3,
+        page_view_count: 3,
+        visit_urls: [cartPage, cartPage, products],
+        visit_starts: ['2026-11-10T10:00:09.500Z', cartNavigation, '2026-11-10T10:00:00.000Z'],
+        load_navigations: ['2026-11-10T10:00:09.500Z', cartNavigation],
+        document_urls: [cartLoad.document_urls, cartLoad.document_urls],
+        document_starts: [cartNavigation, cartLoad.document_starts],
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart']);
+  });
+
+  const routerNavigations = [
+    ['before DOMContentLoaded', '2026-11-10T10:00:05.300Z'],
+    ['in the millisecond of DOMContentLoaded', cartNavigation],
+  ];
+
+  it.each(routerNavigations)(
+    'keeps the page load a router moves to another path %s, as the session timeline does',
+    (_, routedAt) => {
+      const [document] = toSessionDocuments([
+        summaryRow({
+          ...cartLoad,
+          pages: [products, cartItems],
+          visit_count: 3,
+          page_view_count: 3,
+          visit_urls: [cartItems, cartItems, products],
+          visit_starts: [cartNavigation, routedAt, '2026-11-10T10:00:00.000Z'],
+          failed_request_times: '2026-11-10T10:00:05.100Z',
+        }),
+      ]);
+
+      expect(document.js_error_pages).toEqual(['/cart/items']);
+      expect(document.failed_request_pages).toEqual(['/cart/items']);
+    }
+  );
+
+  it.each(routerNavigations)(
+    'gives a load a router moves %s its own span, not the one of the first load of that page',
+    (_, routedAt) => {
+      const [document] = toSessionDocuments([
+        summaryRow({
+          ...cartLoad,
+          pages: [cartItems, products],
+          visit_count: 4,
+          page_view_count: 4,
+          visit_urls: [cartItems, cartItems, products, cartItems],
+          visit_starts: [
+            cartNavigation,
+            routedAt,
+            '2026-11-10T10:00:03.000Z',
+            '2026-11-10T10:00:01.000Z',
+          ],
+          load_navigations: [cartNavigation, '2026-11-10T10:00:01.000Z'],
+          document_urls: [cartLoad.document_urls, cartItems],
+          document_starts: [cartLoad.document_starts, '2026-11-10T10:00:00.000Z'],
+          failed_request_times: '2026-11-10T10:00:04.999Z',
+        }),
+      ]);
+
+      expect(document.js_error_pages).toEqual(['/cart/items']);
+      expect(document.failed_request_pages).toEqual(['/products']);
+    }
+  );
+
+  it('keeps a load a router moves that starts in the millisecond of the page load before it', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        visit_count: 3,
+        page_view_count: 3,
+        visit_urls: [cartItems, cartItems, products],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:05.300Z', cartLoad.document_starts],
+        load_navigations: [cartNavigation, cartLoad.document_starts],
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart/items']);
+  });
+
+  it('matches a load a router moved to the nearest span before the router navigates', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        visit_count: 4,
+        page_view_count: 4,
+        visit_urls: [cartItems, cartItems, cartItems, products],
+        visit_starts: [
+          '2026-11-10T10:00:09.500Z',
+          cartNavigation,
+          '2026-11-10T10:00:05.300Z',
+          '2026-11-10T10:00:00.000Z',
+        ],
+        load_navigations: ['2026-11-10T10:00:09.500Z', cartNavigation],
+        document_urls: [cartItems, products, cartLoad.document_urls, cartLoad.document_urls],
+        document_starts: [
+          '2026-11-10T10:00:09.000Z',
+          '2026-11-10T10:00:05.300Z',
+          cartLoad.document_starts,
+          '2026-11-10T10:00:04.000Z',
+        ],
+        failed_request_times: '2026-11-10T10:00:04.500Z',
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart/items']);
+    expect(document.failed_request_pages).toEqual(['/products']);
+  });
+
+  it('keeps later issues on the page a router comes back to in the millisecond of DOMContentLoaded', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        visit_count: 4,
+        page_view_count: 4,
+        visit_urls: [cartPage, cartPage, 'https://shop.example.com/login', products],
+        visit_starts: [
+          cartNavigation,
+          cartNavigation,
+          '2026-11-10T10:00:05.300Z',
+          '2026-11-10T10:00:00.000Z',
+        ],
+        js_error_times: '2026-11-10T10:00:09.000Z',
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart']);
+  });
+
+  it('keeps the span of its own page when another tab starts loading before the router navigates', () => {
+    const [document] = toSessionDocuments([
+      summaryRow({
+        ...cartLoad,
+        visit_count: 3,
+        page_view_count: 3,
+        visit_urls: [cartPage, cartPage, products],
+        visit_starts: [cartNavigation, '2026-11-10T10:00:05.300Z', '2026-11-10T10:00:00.000Z'],
+        document_urls: [
+          'https://shop.example.com/checkout',
+          cartLoad.document_urls,
+          cartLoad.document_urls,
+        ],
+        document_starts: [
+          '2026-11-10T10:00:05.250Z',
+          cartLoad.document_starts,
+          '2026-11-10T10:00:04.000Z',
+        ],
+        failed_request_times: '2026-11-10T10:00:04.500Z',
+      }),
+    ]);
+
+    expect(document.js_error_pages).toEqual(['/cart']);
+    expect(document.failed_request_pages).toEqual(['/products']);
   });
 
   it('does not extend the oldest retained visit across a truncated navigation', () => {

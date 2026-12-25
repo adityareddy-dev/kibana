@@ -522,6 +522,127 @@ describe('buildPageVisits', () => {
       ]);
     });
 
+    const items = {
+      ...cart,
+      'attributes.url.full': ['https://shop.example.com/cart/items'],
+    };
+    const routedToItems = (offsetMs: number) => ({
+      ...items,
+      '@timestamp': [at(offsetMs)],
+      'attributes.browser.navigation.same_document': [true],
+    });
+
+    it.each([
+      ['before DOMContentLoaded', 5_300, [routedToItems(5_300), items]],
+      ['in the millisecond of DOMContentLoaded', 5_500, [routedToItems(5_500), items]],
+      [
+        'in the millisecond of DOMContentLoaded, returned after it',
+        5_500,
+        [items, routedToItems(5_500)],
+      ],
+    ])('keeps the page load a router moves to another path %s', (_, routedAt, navigations) => {
+      const earlierSpan = { ...cartLoad, '@timestamp': [at(4_000)] };
+      const laterNavigation = {
+        ...routedToItems(8_000),
+        'attributes.url.full': ['https://shop.example.com/checkout'],
+      };
+      const visits = buildPageVisits(
+        [products, earlierSpan, cartLoad, cartError, ...navigations, laterNavigation],
+        startMs,
+        at(10_000)
+      );
+
+      expect(
+        visits.map(({ page, startTime, errorCount }) => [page, startTime, errorCount])
+      ).toEqual([
+        ['/products', at(0), 0],
+        ['/cart/items', at(5_000), 1],
+        ['/cart/items', at(routedAt), 0],
+        ['/checkout', at(8_000), 0],
+      ]);
+    });
+
+    it('matches the page load to the last of two in-app navigations before it', () => {
+      const login = {
+        ...routedToItems(5_300),
+        'attributes.url.full': ['https://shop.example.com/login'],
+      };
+      const visits = buildPageVisits(
+        [products, cartLoad, cartError, login, routedToItems(5_400), items],
+        startMs,
+        at(10_000)
+      );
+
+      expect(
+        visits.map(({ page, startTime, errorCount }) => [page, startTime, errorCount])
+      ).toEqual([
+        ['/products', at(0), 0],
+        ['/cart/items', at(5_000), 1],
+        ['/login', at(5_300), 0],
+        ['/cart/items', at(5_400), 0],
+      ]);
+    });
+
+    it('keeps the span of its own page when another tab starts loading before the router navigates', () => {
+      const otherTabLoad = {
+        '@timestamp': [at(5_250)],
+        name: ['documentLoad'],
+        'attributes.url.full': ['https://shop.example.com/checkout'],
+      };
+      const earlierSpan = { ...cartLoad, '@timestamp': [at(4_000)] };
+      const routed = {
+        ...cart,
+        '@timestamp': [at(5_300)],
+        'attributes.browser.navigation.same_document': [true],
+      };
+      const visits = buildPageVisits(
+        [products, earlierSpan, cartLoad, cartError, otherTabLoad, routed, cart],
+        startMs,
+        at(10_000)
+      );
+
+      expect(
+        visits.map(({ page, startTime, errorCount }) => [page, startTime, errorCount])
+      ).toEqual([
+        ['/products', at(0), 0],
+        ['/cart', at(5_000), 1],
+        ['/cart', at(5_300), 0],
+      ]);
+    });
+
+    it('does not match a page load to a span of another page when its router navigated last without a URL', () => {
+      const withoutUrl = { ...routedToItems(5_400), 'attributes.url.full': [] };
+      const visits = buildPageVisits(
+        [products, cartLoad, cartError, routedToItems(5_300), withoutUrl, items],
+        startMs,
+        at(10_000)
+      );
+
+      expect(visits.map(({ page, errorCount }) => [page, errorCount])).toEqual([
+        ['/products', 1],
+        ['/cart/items', 0],
+        [null, 0],
+        ['/cart/items', 0],
+      ]);
+    });
+
+    it('does not match a page load to a span of another page when the router went elsewhere', () => {
+      const checkout = { ...cart, 'attributes.url.full': ['https://shop.example.com/checkout'] };
+      const visits = buildPageVisits(
+        [products, cartLoad, cartError, routedToItems(5_300), checkout],
+        startMs,
+        at(10_000)
+      );
+
+      expect(
+        visits.map(({ page, startTime, errorCount }) => [page, startTime, errorCount])
+      ).toEqual([
+        ['/products', at(0), 1],
+        ['/cart/items', at(5_300), 0],
+        ['/checkout', at(5_500), 0],
+      ]);
+    });
+
     it('starts no visit for a span without its page view, which the summary does not count', () => {
       const visits = buildPageVisits([products, cartLoad, cartError], startMs, at(10_000));
 

@@ -74,9 +74,11 @@ interface VisitStarts {
 
 /**
  * EDOT logs full-page navigations at DOMContentLoaded, after the page may have thrown errors, so
- * the visit a page load opens starts at its `documentLoad` span, as in the session timeline: each
- * span goes to the nearest navigation after it, when that one is a page load of the same page. An
- * in-app navigation a router makes before DOMContentLoaded stays a visit of its own, after it.
+ * the visit a page load opens starts at its `documentLoad` span, as in the session timeline: the
+ * latest span of its page. An in-app navigation a router makes before DOMContentLoaded stays a
+ * visit of its own, after it. If it changes the path, the page load's navigation has the new page
+ * and its span still the old one, so without a span of the new page the load takes the latest one
+ * from before the router's navigation. Only spans since the page load before it count.
  */
 const visitStartsOf = (row: EsqlRow, visitUrls: string[]): VisitStarts => {
   const starts = stringsOf(row.visit_starts);
@@ -88,40 +90,35 @@ const visitStartsOf = (row: EsqlRow, visitUrls: string[]): VisitStarts => {
   const documentUrls = urlsOf(row.document_urls);
   if (documentStarts.length !== documentUrls.length) return unchanged;
 
-  // Without a preceding navigation the span could belong to a truncated visit.
-  const lastIndex = starts.length - 1;
-  const navigations = starts.flatMap((start, index) =>
-    loads.has(start) && index < lastIndex
-      ? [{ at: Date.parse(start), page: pathOfPageRef(visitUrls[index]), index }]
-      : []
-  );
+  // Every list is newest first.
+  const loadTimes = [...loads].map((start) => Date.parse(start));
+  const pages = visitUrls.map(pathOfPageRef);
   const spans = documentStarts.map((start, index) => ({
+    start,
     at: Date.parse(start),
     page: pathOfPageRef(documentUrls[index]),
-    index,
   }));
-  // Newest first, a navigation before the span of the same time
-  const timeline = [
-    ...navigations.map((entry) => ({ ...entry, isSpan: false })),
-    ...spans.map((entry) => ({ ...entry, isSpan: true })),
-  ].sort((a, b) => b.at - a.at || Number(a.isSpan) - Number(b.isSpan));
+  const visits = starts.map((start, index) => {
+    const visit = { url: visitUrls[index], start };
+    // Without a preceding navigation the span could belong to a truncated visit.
+    if (!loads.has(start) || index === starts.length - 1) return visit;
 
-  const spanOfVisit = new Map<number, number>();
-  let pending: (typeof navigations)[number] | undefined;
-  for (const entry of timeline) {
-    if (!entry.isSpan) {
-      pending = entry;
-    } else if (pending && pending.page === entry.page) {
-      spanOfVisit.set(pending.index, entry.index);
-      pending = undefined;
-    }
-  }
-  if (spanOfVisit.size === 0) return unchanged;
-
-  const visits = starts.map((start, index) => ({
-    url: visitUrls[index],
-    start: documentStarts[spanOfVisit.get(index) ?? -1] ?? start,
-  }));
+    const at = Date.parse(start);
+    const page = pages[index];
+    const previousLoad = loadTimes.find((time) => time < at) ?? -Infinity;
+    const candidates = spans.filter((span) => span.at >= previousLoad && span.at < at);
+    // A navigation to the same page right before the page load's is taken for its router's.
+    const isRouted = page !== null && page === pages[index + 1];
+    const routedAt = isRouted ? Date.parse(starts[index + 1]) : -Infinity;
+    const span =
+      candidates.find((candidate) => candidate.page === page) ??
+      candidates.find((candidate) => candidate.at < routedAt);
+    if (!span) return visit;
+    // `loads` holds times, so a router's navigation in the page load's millisecond looks like a
+    // page load too. Only one of the two moves.
+    loads.delete(start);
+    return { ...visit, start: span.start };
+  });
   if (visits.some(({ start }) => Number.isNaN(Date.parse(start)))) return unchanged;
   // A visit moved to its span's time goes after the in-app navigations in between.
   visits.sort((a, b) => Date.parse(b.start) - Date.parse(a.start));

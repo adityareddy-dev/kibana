@@ -283,27 +283,49 @@ export const buildTimeline = (
  * not followed by its page load's navigation starts none, as the summary doesn't count it, nor
  * does it take over an in-app navigation to the same page that comes after it. An in-app
  * navigation a router makes before `DOMContentLoaded` leaves the page load's navigation pending.
+ * If it changes the path, the page load's navigation has the new page and its span still the old
+ * one. The load then takes the nearest span from before the router's navigation, unless there is
+ * one of the new page. Only spans since the page load before it count.
  */
 const pageLoadStarts = (
   events: OtelEventFields[]
 ): Map<number, { pageView: number; startTime: string }> => {
   const starts = new Map<number, { pageView: number; startTime: string }>();
-  let nextPageView: number | undefined;
+  // Going back in time: the page load that has no span of its own page yet, the page its router went
+  // to last, and the nearest span of another page, which it keeps if none of its own turns up
+  let pending: { pageView: number; routedPage?: string; routedSpan?: number } | undefined;
+  let inApp: { page: string; time: string | null } | undefined;
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     const startTime = fieldString(event, '@timestamp');
     if (classify(event) === 'page_view') {
       if (attributeString(event, BROWSER_NAVIGATION_SAME_DOCUMENT) === 'false') {
-        nextPageView = index;
+        // A router's navigation and the page load's can share a millisecond, and Elasticsearch
+        // returns those in any order.
+        pending = {
+          pageView: index,
+          routedPage: inApp?.time === startTime ? inApp.page : undefined,
+        };
+      } else {
+        // '' matches no page, so a navigation without a URL still counts as the last one.
+        inApp = { page: pageOf(event) ?? '', time: startTime };
+        if (pending) {
+          pending.routedPage ??= inApp.page;
+        }
       }
-    } else if (
-      eventNameOf(event) === EVENT_DOCUMENT_LOAD &&
-      startTime &&
-      nextPageView !== undefined &&
-      pageOf(events[nextPageView]) === pageOf(event)
-    ) {
-      starts.set(index, { pageView: nextPageView, startTime });
-      nextPageView = undefined;
+    } else if (eventNameOf(event) === EVENT_DOCUMENT_LOAD && startTime && pending) {
+      const { pageView, routedPage, routedSpan } = pending;
+      const page = pageOf(events[pageView]);
+      if (page === pageOf(event)) {
+        if (routedSpan !== undefined) {
+          starts.delete(routedSpan);
+        }
+        starts.set(index, { pageView, startTime });
+        pending = undefined;
+      } else if (page === routedPage && routedSpan === undefined) {
+        starts.set(index, { pageView, startTime });
+        pending.routedSpan = index;
+      }
     }
   }
   return starts;
